@@ -1,0 +1,6 @@
+*__pycache__
+*.ckpt
+Wan-AI
+# all results*/
+results_*
+models/*
