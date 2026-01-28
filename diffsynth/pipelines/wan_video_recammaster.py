@@ -11,13 +11,13 @@ from einops import rearrange
 import numpy as np
 from PIL import Image
 from tqdm import tqdm
-from typing import Optional
+from typing import Optional, Dict
 
 from ..vram_management import enable_vram_management, AutoWrappedModule, AutoWrappedLinear
 from ..models.wan_video_text_encoder import T5RelativeEmbedding, T5LayerNorm
 from ..models.wan_video_dit import RMSNorm, sinusoidal_embedding_1d
 from ..models.wan_video_vae import RMS_norm, CausalConv3d, Upsample
-
+from ..models.paired_3d_track_conditioner_chatgpt import Paired3DTrackConditioner
 
 
 class WanVideoReCamMasterPipeline(BasePipeline):
@@ -177,9 +177,14 @@ class WanVideoReCamMasterPipeline(BasePipeline):
         return frames
     
     
-    def prepare_extra_input(self, latents=None):
-        return {}
-    
+    def prepare_extra_input(self, latents=None, tracks_src=None, tracks_tgt=None, image_size=None):
+        extra = {}
+        if tracks_src is not None and tracks_tgt is not None:
+            extra["tracks_src"] = tracks_src
+            extra["tracks_tgt"] = tracks_tgt
+            extra["image_size"] = image_size
+        return extra
+
     
     def encode_video(self, input_video, tiled=True, tile_size=(34, 34), tile_stride=(18, 16)):
         latents = self.vae.encode(input_video, device=self.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
@@ -197,7 +202,8 @@ class WanVideoReCamMasterPipeline(BasePipeline):
         prompt,
         negative_prompt="",
         source_video=None,
-        target_camera=None,
+        tracks_src=None,
+        tracks_tgt=None,        
         input_image=None,
         input_video=None,
         denoising_strength=1.0,
@@ -246,9 +252,6 @@ class WanVideoReCamMasterPipeline(BasePipeline):
         source_video = source_video.to(dtype=self.torch_dtype, device=self.device)
         source_latents = self.encode_video(source_video, **tiler_kwargs).to(dtype=self.torch_dtype, device=self.device)
 
-        # Process target camera (recammaster)
-        cam_emb = target_camera.to(dtype=self.torch_dtype, device=self.device)
-
         # Encode prompts
         self.load_models_to_device(["text_encoder"])
         prompt_emb_posi = self.encode_prompt(prompt, positive=True)
@@ -263,7 +266,12 @@ class WanVideoReCamMasterPipeline(BasePipeline):
             image_emb = {}
             
         # Extra input
-        extra_input = self.prepare_extra_input(latents)
+        extra_input = self.prepare_extra_input(
+            latents=None,
+            tracks_src=tracks_src,
+            tracks_tgt=tracks_tgt,
+            image_size=(height, width),
+        )
         
         # TeaCache
         tea_cache_posi = {"tea_cache": TeaCache(num_inference_steps, rel_l1_thresh=tea_cache_l1_thresh, model_id=tea_cache_model_id) if tea_cache_l1_thresh is not None else None}
@@ -277,9 +285,9 @@ class WanVideoReCamMasterPipeline(BasePipeline):
 
             latents_input = torch.cat([latents, source_latents], dim=2)
             # Inference
-            noise_pred_posi = model_fn_wan_video(self.dit, latents_input, timestep=timestep, cam_emb=cam_emb, **prompt_emb_posi, **image_emb, **extra_input, **tea_cache_posi)
+            noise_pred_posi = model_fn_wan_video(self.dit, latents_input, timestep=timestep, **prompt_emb_posi, **image_emb, **extra_input, **tea_cache_posi)
             if cfg_scale != 1.0:
-                noise_pred_nega = model_fn_wan_video(self.dit, latents_input, timestep=timestep, cam_emb=cam_emb, **prompt_emb_nega, **image_emb, **extra_input, **tea_cache_nega)
+                noise_pred_nega = model_fn_wan_video(self.dit, latents_input, timestep=timestep, **prompt_emb_nega, **image_emb, **extra_input, **tea_cache_nega)
                 noise_pred = noise_pred_nega + cfg_scale * (noise_pred_posi - noise_pred_nega)
             else:
                 noise_pred = noise_pred_posi
@@ -354,7 +362,6 @@ def model_fn_wan_video(
     dit: WanModel,
     x: torch.Tensor,
     timestep: torch.Tensor,
-    cam_emb: torch.Tensor,
     context: torch.Tensor,
     clip_feature: Optional[torch.Tensor] = None,
     y: Optional[torch.Tensor] = None,
@@ -371,7 +378,60 @@ def model_fn_wan_video(
         context = torch.cat([clip_embdding, context], dim=1)
     
     x, (f, h, w) = dit.patchify(x)
+    # --------------------------
+    # Track conditioner injection
+    # --------------------------
+    tracks_src = kwargs.get("tracks_src", None)
+    tracks_tgt = kwargs.get("tracks_tgt", None)
+    image_size = kwargs.get("image_size", None)  # (H_img, W_img), optional
+    token_order = kwargs.get("token_order", "tgt_src")  # match your latents concat order
+    # import IPython; IPython.embed()
+    tau_pair = None
+    if tracks_src is not None and tracks_tgt is not None:
+        def _to_dict(d: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+            return {k: v.to(device=x.device, dtype=x.dtype) for k, v in d.items()}
+
+        tracks_src = _to_dict(tracks_src)
+        tracks_tgt = _to_dict(tracks_tgt)
+
+        # F_lat from tracks (e.g., 21). Patchify returned f (e.g., 42) = 2*F_lat for paired latents.
+        F_lat = int(tracks_src["coords"].shape[1])
+        per = F_lat * h * w
+        expected = 2 * per
+        if x.shape[1] != expected:
+            raise ValueError(
+                f"[TrackCond] token length mismatch: x.shape[1]={x.shape[1]} "
+                f"but expected 2*F_lat*h*w={expected} (F_lat={F_lat}, h={h}, w={w}). "
+                f"Check your latent concat order and num_frames/latent_stride."
+            )
+
+        if token_order == "tgt_src":
+            nu_tgt_tokens = x[:, :per]
+            nu_src_tokens = x[:, per:]
+        elif token_order == "src_tgt":
+            nu_src_tokens = x[:, :per]
+            nu_tgt_tokens = x[:, per:]
+        else:
+            raise ValueError(f"Unknown token_order={token_order}")
+
+        tau_pair = dit.paired_track_conditioner(
+            nu_src_tokens=nu_src_tokens,     # <-- 新增：source video tokens
+            tracks_tgt=tracks_tgt,
+            tracks_src=tracks_src,
+            token_hw=(h, w),
+            image_size=image_size,
+            token_order=token_order,
+        )  # (B, 2*F_lat*h*w, dim)
+
+        x = x + tau_pair
+        with torch.no_grad():
+            # 假设 x 是你准备加条件的 feature，tau 是 conditioner 输出
+            x32 = x.detach().float()
+            tau32 = tau_pair.detach().float()
+            print("[INJECT] x std:", x32.std().item(), "tau std:", tau32.std().item())
     
+    
+    # print("debug: x.shape", x.shape, x.max)
     freqs = torch.cat([
         dit.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
         dit.freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
@@ -390,7 +450,7 @@ def model_fn_wan_video(
     else:
         # blocks
         for block in dit.blocks:
-            x = block(x, context, cam_emb, t_mod, freqs)
+            x = block(x, context, t_mod, freqs)
         if tea_cache is not None:
             tea_cache.store(x)
 

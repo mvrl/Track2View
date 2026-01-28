@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Dict
 from einops import rearrange
 from .utils import hash_state_dict_keys
 try:
@@ -23,6 +23,7 @@ try:
 except ModuleNotFoundError:
     SAGE_ATTN_AVAILABLE = False
     
+from .paired_3d_track_conditioner import Paired3DTrackConditioner
     
 def flash_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads: int, compatibility_mode=False):
     if compatibility_mode:
@@ -200,19 +201,13 @@ class DiTBlock(nn.Module):
             approximate='tanh'), nn.Linear(ffn_dim, dim))
         self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
 
-    def forward(self, x, context, cam_emb, t_mod, freqs):
+    def forward(self, x, context, t_mod, freqs):
         # msa: multi-head self-attention  mlp: multi-layer perceptron
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.modulation.to(dtype=t_mod.dtype, device=t_mod.device) + t_mod).chunk(6, dim=1)
         input_x = modulate(self.norm1(x), shift_msa, scale_msa)
 
-        # encode camera
-        cam_emb = self.cam_encoder(cam_emb)
-        cam_emb = cam_emb.repeat(1, 2, 1)
-        cam_emb = cam_emb.unsqueeze(2).unsqueeze(3).repeat(1, 1, 30, 52, 1)
-        cam_emb = rearrange(cam_emb, 'b f h w d -> b (f h w) d')
-        input_x = input_x + cam_emb
-        x = x + gate_msa * self.projector(self.self_attn(input_x, freqs))
+        x = x + gate_msa * self.self_attn(input_x, freqs)
         
         x = x + self.cross_attn(self.norm3(x), context)
         input_x = modulate(self.norm2(x), shift_mlp, scale_mlp)
@@ -293,6 +288,12 @@ class WanModel(torch.nn.Module):
         head_dim = dim // num_heads
         self.freqs = precompute_freqs_cis_3d(head_dim)
 
+        # Track conditioner (registered module; used only if tracks_* passed in forward)
+        print(f"[INFO] dim: {dim}, num_heads: {num_heads}")
+        self.paired_track_conditioner = Paired3DTrackConditioner(
+            dim=dim,         # 1536
+            num_heads=num_heads,    # 12
+        )
         if has_image_input:
             self.img_emb = MLP(1280, dim)  # clip_feature_dim = 1280
 
@@ -312,7 +313,6 @@ class WanModel(torch.nn.Module):
     def forward(self,
                 x: torch.Tensor,
                 timestep: torch.Tensor,
-                cam_emb: torch.Tensor,
                 context: torch.Tensor,
                 clip_feature: Optional[torch.Tensor] = None,
                 y: Optional[torch.Tensor] = None,
@@ -329,8 +329,62 @@ class WanModel(torch.nn.Module):
             x = torch.cat([x, y], dim=1)  # (b, c_x + c_y, f, h, w)
             clip_embdding = self.img_emb(clip_feature)
             context = torch.cat([clip_embdding, context], dim=1)
-        
-        x, (f, h, w) = self.patchify(x)
+        # x: torch.Size([1, 16, 42, 60, 104])
+        x, (f, h, w) = self.patchify(x)  # token sequence (B, f*h*w, dim):contentReference[oaicite:2]{index=2}
+
+        # x: torch.Size([1, 65520, 1536]), 42, 30, 52
+        # --------------------------
+        # Track conditioner injection
+        # --------------------------
+        # import IPython; IPython.embed()
+        tracks_src = kwargs.get("tracks_src", None)
+        tracks_tgt = kwargs.get("tracks_tgt", None)
+        image_size = kwargs.get("image_size", None)  # (H_img, W_img), optional
+        token_order = kwargs.get("token_order", "tgt_src")  # match your latents concat order
+        tau_pair = None
+        if tracks_src is not None and tracks_tgt is not None:
+            def _to_dict(d: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+                return {k: v.to(device=x.device, dtype=x.dtype) for k, v in d.items()}
+
+            tracks_src = _to_dict(tracks_src)
+            tracks_tgt = _to_dict(tracks_tgt)
+
+            # F_lat from tracks (e.g., 21). Patchify returned f (e.g., 42) = 2*F_lat for paired latents.
+            F_lat = int(tracks_src["coords"].shape[1])
+            per = F_lat * h * w
+            expected = 2 * per
+            if x.shape[1] != expected:
+                raise ValueError(
+                    f"[TrackCond] token length mismatch: x.shape[1]={x.shape[1]} "
+                    f"but expected 2*F_lat*h*w={expected} (F_lat={F_lat}, h={h}, w={w}). "
+                    f"Check your latent concat order and num_frames/latent_stride."
+                )
+
+            if token_order == "tgt_src":
+                nu_tgt_tokens = x[:, :per]
+                nu_src_tokens = x[:, per:]
+            elif token_order == "src_tgt":
+                nu_src_tokens = x[:, :per]
+                nu_tgt_tokens = x[:, per:]
+            else:
+                raise ValueError(f"Unknown token_order={token_order}")
+
+            tau_pair = self.paired_track_conditioner(
+                nu_src_tokens=nu_src_tokens,     # <-- 新增：source video tokens
+                tracks_tgt=tracks_tgt,
+                tracks_src=tracks_src,
+                token_hw=(h, w),
+                image_size=image_size,
+                token_order=token_order,
+            )  # (B, 2*F_lat*h*w, dim)
+            # print("tau_pair mean/std:", float(tau_pair.float().mean()), float(tau_pair.float().std()))
+            # print("tau_pair:", tau_pair)
+            x = x + tau_pair
+            with torch.no_grad():
+                # 假设 x 是你准备加条件的 feature，tau 是 conditioner 输出
+                x32 = x.detach().float()
+                tau32 = tau_pair.detach().float()
+                print("[INJECT] x std:", x32.std().item(), "tau std:", tau32.std().item())
         
         freqs = torch.cat([
             self.freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
@@ -349,17 +403,17 @@ class WanModel(torch.nn.Module):
                     with torch.autograd.graph.save_on_cpu():
                         x = torch.utils.checkpoint.checkpoint(
                             create_custom_forward(block),
-                            x, context, cam_emb, t_mod, freqs,
+                            x, context, t_mod, freqs,
                             use_reentrant=False,
                         )
                 else:
                     x = torch.utils.checkpoint.checkpoint(
                         create_custom_forward(block),
-                        x, context, cam_emb, t_mod, freqs,
+                        x, context, t_mod, freqs,
                         use_reentrant=False,
                     )
             else:
-                x = block(x, context, cam_emb, t_mod, freqs)
+                x = block(x, context, t_mod, freqs)
 
         x = self.head(x, t)
         x = self.unpatchify(x, (f, h, w))
