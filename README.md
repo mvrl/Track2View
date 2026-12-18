@@ -19,6 +19,7 @@
 
 ## 📢 News
 
+- **[2026.12]** 🎉 Track2View is accepted by **ICLR 2027**! Code, pretrained weights and data annotations are being prepared for release.
 - **[2026.06]** Project page and paper are now available. **Code and data annotations are coming soon.**
 
 ## 📖 Abstract
@@ -51,11 +52,11 @@ baselines.
 If you find our work helpful, please consider leaving a star and citing our paper:
 
 ```bibtex
-@article{track2view2026,
-  title   = {Track2View: 4D-Consistent Camera-Controlled Video Generation
-             via Paired 3D Point Tracks},
-  author  = {Feng Qiao and Zhaochong An and Zhexiao Xiong and Serge Belongie and Nathan Jacobs},
-  journal = {arXiv preprint arXiv:2606.15534},
-  year    = {2026}
+@inproceedings{qiao2027track2view,
+  title     = {Track2View: 4D-Consistent Camera-Controlled Video Generation
+               via Paired 3D Point Tracks},
+  author    = {Feng Qiao and Zhaochong An and Zhexiao Xiong and Serge Belongie and Nathan Jacobs},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2027}
 }
 ```
